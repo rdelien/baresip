@@ -14,7 +14,81 @@
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/pixdesc.h>
+#include <libswscale/swscale.h>
 #include "mod_avformat.h"
+
+
+/* Cameras (esp. AXIS) often deliver yuvj420p (full-range YUV, 0-255).
+   baresip's downstream pipeline and libx264 expect yuv420p (limited,
+   16-235), and our swscale module doesn't call sws_setColorspaceDetails,
+   so range conversion never happens — the phone sees near-black video.
+   Convert here, once per frame, using a cached SwsContext. */
+static int convert_yuvj_to_yuv(AVFrame *src)
+{
+	static struct SwsContext *sws_ctx;
+	static int cached_w, cached_h, cached_fmt = -1;
+	AVFrame *dst;
+	enum AVPixelFormat dst_fmt;
+	int ret;
+
+	if (src->format == AV_PIX_FMT_YUVJ420P)
+		dst_fmt = AV_PIX_FMT_YUV420P;
+	else if (src->format == AV_PIX_FMT_YUVJ422P)
+		dst_fmt = AV_PIX_FMT_YUV422P;
+	else
+		return 0;
+
+	dst = av_frame_alloc();
+	if (!dst)
+		return AVERROR(ENOMEM);
+
+	dst->format = dst_fmt;
+	dst->width  = src->width;
+	dst->height = src->height;
+
+	ret = av_frame_get_buffer(dst, 0);
+	if (ret < 0) {
+		av_frame_free(&dst);
+		return ret;
+	}
+
+	if (!sws_ctx || cached_w != src->width || cached_h != src->height
+	    || cached_fmt != src->format) {
+
+		const int *inv_tbl, *tbl;
+		int src_range, dst_range, bright, contr, sat;
+
+		sws_freeContext(sws_ctx);
+		sws_ctx = sws_getContext(src->width, src->height, src->format,
+					 src->width, src->height, dst_fmt,
+					 0, NULL, NULL, NULL);
+		if (!sws_ctx) {
+			av_frame_free(&dst);
+			return -1;
+		}
+
+		sws_getColorspaceDetails(sws_ctx, (int **)&inv_tbl, &src_range,
+					 (int **)&tbl, &dst_range,
+					 &bright, &contr, &sat);
+		/* src=full range (yuvj), dst=limited range */
+		sws_setColorspaceDetails(sws_ctx, inv_tbl, 1, tbl, 0,
+					 bright, contr, sat);
+
+		cached_w   = src->width;
+		cached_h   = src->height;
+		cached_fmt = src->format;
+	}
+
+	sws_scale(sws_ctx, (const uint8_t * const *)src->data, src->linesize,
+		  0, src->height, dst->data, dst->linesize);
+
+	av_frame_copy_props(dst, src);
+	dst->format = dst_fmt;
+	av_frame_unref(src);
+	av_frame_move_ref(src, dst);
+	av_frame_free(&dst);
+	return 1;
+}
 
 
 struct vidsrc_st {
@@ -182,6 +256,8 @@ void avformat_video_decode(struct shared *st, AVPacket *pkt)
 		av_frame_move_ref(frame, frame2);
 		av_frame_free(&frame2);
 	}
+
+	convert_yuvj_to_yuv(frame);
 
 	vf.fmt = avpixfmt_to_vidfmt(frame->format);
 	if (vf.fmt == (enum vidfmt)-1) {
